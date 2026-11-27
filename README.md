@@ -1,6 +1,6 @@
 # VietDub cho iPhone
 
-VietDub là app chạy cùng YouTube chính thức. Khi bạn cấp quyền chia sẻ màn hình, app thử nhận luồng âm thanh hệ thống bằng ScreenCaptureKit, nhận dạng lời tiếng Anh theo đoạn khoảng 4,5 giây, dịch sang tiếng Việt và đọc bằng giọng có sẵn trên iPhone. Tiếng Việt phát cùng tiếng YouTube và sẽ trễ hơn lời gốc. Bản thử ưu tiên theo kịp video nên có thể bỏ qua đoạn cũ khi xử lý chậm hơn tốc độ phát.
+VietDub là app chạy cùng YouTube chính thức. Khi bạn cấp quyền chia sẻ màn hình, app thử nhận luồng âm thanh hệ thống bằng ScreenCaptureKit, nhận dạng lời tiếng Anh liên tục bằng SpeechAnalyzer, dịch sang tiếng Việt và đọc bằng giọng có sẵn trên iPhone. Tiếng Việt phát cùng tiếng YouTube và sẽ trễ hơn lời gốc. Bản thử ưu tiên theo kịp video nên có thể bỏ qua đoạn cũ khi xử lý chậm hơn tốc độ phát.
 
 App xử lý âm thanh trong bộ nhớ, dùng nhận dạng trên máy và dịch bằng các gói ngôn ngữ của Apple. App không lưu bản ghi và không yêu cầu API key. Có thể cần mạng để tải gói ngôn ngữ lần đầu. Khi chia sẻ toàn màn hình, luồng âm thanh có thể chứa cả âm thanh của app khác trên thiết bị.
 
@@ -22,7 +22,7 @@ App xử lý âm thanh trong bộ nhớ, dùng nhận dạng trên máy và dị
 1. Mở VietDub và bấm **Kiểm tra thu âm**. Xác nhận chia sẻ toàn màn hình trong hộp thoại hệ thống.
 2. Bấm **Mở YouTube**, rồi phát khoảng 15 giây của một video có lời thoại tiếng Anh rõ. Trở lại VietDub và xem **Thời lượng âm thanh nhận được** và **Đỉnh tín hiệu**. Bộ đếm tăng cho biết có gói âm thanh. Đỉnh cao hơn mức im lặng cho biết có tín hiệu, dù tín hiệu đó có thể đến từ bất kỳ âm thanh hệ thống nào.
 3. Dừng phiên kiểm tra. Bấm **Chuẩn bị ngôn ngữ** và chấp nhận tải gói nếu được hỏi. Bấm **Nghe thử giọng Việt** để kiểm tra phần phát.
-4. Bấm **Bắt đầu dịch**, cấp quyền nhận dạng giọng nói và xác nhận chia sẻ toàn màn hình. Mở lại YouTube. Nếu nghe lời Việt sau một vài giây, xem tiếp và thử tạm dừng hay tua để đánh giá độ trễ.
+4. Bấm **Bắt đầu dịch**, xác nhận chia sẻ toàn màn hình. Mở lại YouTube. Nếu nghe lời Việt sau một vài giây, xem tiếp và thử tạm dừng hay tua để đánh giá độ trễ.
 5. Để dừng, vào VietDub và bấm **Dừng phiên**, hoặc dừng chia sẻ qua điều khiển hệ thống của iOS.
 
 Nếu bộ đếm vẫn bằng 0 hoặc tín hiệu im lặng sau khi mở YouTube, ghi lại phiên bản iOS và trạng thái hiển thị trong VietDub. Nếu có tín hiệu mà chưa nghe tiếng Việt, kiểm tra dòng lỗi và bản nhận dạng trên màn hình VietDub.

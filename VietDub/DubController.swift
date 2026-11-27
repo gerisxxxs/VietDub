@@ -24,7 +24,6 @@ final class DubController: NSObject, ObservableObject {
     @Published private(set) var detail = ""
 
     private let picker = SCContentSharingPicker.shared
-    private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
     private let speaker = AVSpeechSynthesizer()
     private var stream: SCStream?
     private var translator: TranslationSession?
@@ -32,34 +31,28 @@ final class DubController: NSObject, ObservableObject {
     private var observingPicker = false
     private var ownsAudioSession = false
     private var totalAudio: Double = 0
-    private var nextSegment = 0
     private var captureOnly = false
-    private var active: Segment?
-    private var bufferedAudio: [(buffer: CMSampleBuffer, seconds: Double)] = []
-    private var bufferedSeconds: Double = 0
+    private var speechLocale: Locale?
+    private var analyzer: SpeechAnalyzer?
+    private var analyzerInput: AsyncStream<AnalyzerInput>.Continuation?
+    private var transcriptionWork: Task<Void, Never>?
+    private var analysisFormat: AVAudioFormat?
+    private var audioConverter: AVAudioConverter?
     private var translationWork: Task<Void, Never>?
     private var pendingSpeech: String?
     private var pendingTranslation: String?
 
-    private final class Segment {
-        let number: Int
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        var task: SFSpeechRecognitionTask?
-        var timeout: Task<Void, Never>?
-        var duration: Double = 0
-        var inputEnded = false
-        var latestText = ""
+    private enum RecognitionSetupError: LocalizedError {
+        case unavailable
+        case missingFormat
+        case incompatibleAudio
 
-        init(number: Int) {
-            self.number = number
-            request.requiresOnDeviceRecognition = true
-            request.shouldReportPartialResults = true
-            request.addsPunctuation = true
-        }
-
-        func cancel() {
-            timeout?.cancel()
-            task?.cancel()
+        var errorDescription: String? {
+            switch self {
+            case .unavailable: "iPhone này chưa hỗ trợ mô hình nhận dạng tiếng Anh."
+            case .missingFormat: "Chưa có định dạng cho mô hình nhận dạng tiếng Anh."
+            case .incompatibleAudio: "Không chuyển được âm thanh YouTube sang định dạng nhận dạng."
+            }
         }
     }
 
@@ -77,7 +70,16 @@ final class DubController: NSObject, ObservableObject {
         do {
             try await session.prepareTranslation()
             _ = try await session.translate("This is a translation test.")
+            status = "Đang chuẩn bị mô hình nhận dạng tiếng Anh…"
+            guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en-US")) else {
+                throw RecognitionSetupError.unavailable
+            }
+            let transcriber = SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
+            if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+                try await request.downloadAndInstall()
+            }
             try Task.checkCancellation()
+            speechLocale = locale
             modelsReady = true
             status = "Sẵn sàng dịch Anh → Việt."
         } catch is CancellationError {
@@ -100,21 +102,17 @@ final class DubController: NSObject, ObservableObject {
         let id = UUID()
         sessionID = id
         if !captureOnly {
-            status = "Đang kiểm tra quyền nhận dạng giọng nói…"
-            let authorization = await withCheckedContinuation { continuation in
-                SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }
-            }
-            guard id == sessionID else { return }
-
-            guard authorization == .authorized else {
-                await stop("Hãy cấp quyền Nhận dạng giọng nói trong Cài đặt.")
+            status = "Đang khởi động nhận dạng tiếng Anh…"
+            do {
+                try await startRecognition(sessionID: id)
+                guard id == sessionID else { return }
+                translator = TranslationSession(installedSource: Self.english, target: Self.vietnamese)
+            } catch {
+                guard id == sessionID else { return }
+                detail = error.localizedDescription
+                await stop("Không khởi động được bộ nhận dạng.")
                 return
             }
-            guard recognizer?.supportsOnDeviceRecognition == true else {
-                await stop("Nhận dạng tiếng Anh trên thiết bị chưa khả dụng.")
-                return
-            }
-            translator = TranslationSession(installedSource: Self.english, target: Self.vietnamese)
         }
 
         var pickerConfiguration = SCContentSharingPickerConfiguration()
@@ -194,10 +192,14 @@ final class DubController: NSObject, ObservableObject {
 
         let oldStream = stream
         stream = nil
-        active?.cancel()
-        active = nil
-        bufferedAudio.removeAll()
-        bufferedSeconds = 0
+        let oldAnalyzer = analyzer
+        analyzer = nil
+        analyzerInput?.finish()
+        analyzerInput = nil
+        transcriptionWork?.cancel()
+        transcriptionWork = nil
+        audioConverter = nil
+        analysisFormat = nil
         pendingSpeech = nil
         pendingTranslation = nil
         translationWork?.cancel()
@@ -207,6 +209,7 @@ final class DubController: NSObject, ObservableObject {
         releasePlayback()
 
         if let oldStream { try? await oldStream.stopCapture() }
+        await oldAnalyzer?.cancelAndFinishNow()
         busy = false
         stopping = false
     }
@@ -220,7 +223,6 @@ final class DubController: NSObject, ObservableObject {
         englishText = ""
         vietnameseText = ""
         detail = ""
-        nextSegment = 0
     }
 
     private func configurePlayback() throws {
@@ -247,29 +249,23 @@ final class DubController: NSObject, ObservableObject {
         guard seconds > 0 else { return }
 
         totalAudio += seconds
-        if totalAudio - receivedSeconds >= 0.25 {
-            receivedSeconds = totalAudio
-            if let peak = peakLevel(of: buffer) {
-                audioLevel = max(audioLevel ?? -80, peak)
-            }
+        let measureLevel = totalAudio - receivedSeconds >= 0.25
+        if measureLevel { receivedSeconds = totalAudio }
+        guard measureLevel || !captureOnly else { return }
+        guard let pcm = makePCMBuffer(from: buffer) else {
+            if !captureOnly { detail = RecognitionSetupError.incompatibleAudio.localizedDescription }
+            return
         }
-
-        guard !captureOnly else { return }
-
-        bufferedAudio.append((buffer, seconds))
-        bufferedSeconds += seconds
-        if bufferedSeconds > 5, let oldest = bufferedAudio.first {
-            bufferedSeconds -= oldest.seconds
-            bufferedAudio.removeFirst()
+        if measureLevel, let peak = peakLevel(of: pcm) {
+            audioLevel = max(audioLevel ?? -80, peak)
         }
-        feedRecognition()
+        if !captureOnly { sendForRecognition(pcm) }
     }
 
-    private func peakLevel(of buffer: CMSampleBuffer) -> Double? {
+    private func makePCMBuffer(from buffer: CMSampleBuffer) -> AVAudioPCMBuffer? {
         guard let description = CMSampleBufferGetFormatDescription(buffer),
               let streamDescription = CMAudioFormatDescriptionGetStreamBasicDescription(description),
-              let format = AVAudioFormat(streamDescription: streamDescription),
-              format.channelCount == 1 else { return nil }
+              let format = AVAudioFormat(streamDescription: streamDescription) else { return nil }
         let frames = CMSampleBufferGetNumSamples(buffer)
         guard let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)) else {
             return nil
@@ -278,7 +274,12 @@ final class DubController: NSObject, ObservableObject {
         guard CMSampleBufferCopyPCMDataIntoAudioBufferList(
             buffer, at: 0, frameCount: Int32(frames), into: pcm.mutableAudioBufferList
         ) == 0 else { return nil }
+        return pcm
+    }
 
+    private func peakLevel(of pcm: AVAudioPCMBuffer) -> Double? {
+        guard pcm.format.channelCount == 1 else { return nil }
+        let frames = Int(pcm.frameLength)
         let peak: Double
         if let samples = pcm.floatChannelData?[0] {
             peak = (0..<frames).reduce(0.0) { max($0, Double(abs(samples[$1]))) }
@@ -290,71 +291,80 @@ final class DubController: NSObject, ObservableObject {
         return 20 * log10(max(peak, 0.0001))
     }
 
-    private func feedRecognition() {
-        guard !bufferedAudio.isEmpty else { return }
-        if active == nil { beginSegment() }
-        guard let segment = active, !segment.inputEnded else { return }
-
-        let audio = bufferedAudio
-        bufferedAudio.removeAll(keepingCapacity: true)
-        bufferedSeconds = 0
-        for sample in audio {
-            segment.request.appendAudioSampleBuffer(sample.buffer)
-            segment.duration += sample.seconds
+    private func startRecognition(sessionID id: UUID) async throws {
+        guard let speechLocale else { throw RecognitionSetupError.unavailable }
+        let transcriber = SpeechTranscriber(locale: speechLocale, preset: .progressiveTranscription)
+        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
+            throw RecognitionSetupError.missingFormat
         }
-        if segment.duration >= 4.5 { finishInput(segment) }
-    }
-
-    private func beginSegment() {
-        guard let recognizer, recognizer.isAvailable else {
-            detail = "Nhận dạng tiếng Anh đang tạm thời không khả dụng."
+        guard id == sessionID else { return }
+        let newAnalyzer = SpeechAnalyzer(modules: [transcriber])
+        try await newAnalyzer.prepareToAnalyze(in: format)
+        guard id == sessionID else {
+            await newAnalyzer.cancelAndFinishNow()
             return
         }
 
-        let segment = Segment(number: nextSegment)
-        nextSegment += 1
-        active = segment
-        let id = sessionID
-        let number = segment.number
-        segment.task = recognizer.recognitionTask(with: segment.request) { [weak self] result, error in
-            let text = result?.bestTranscription.formattedString
-            let finished = result?.isFinal == true || error != nil
-            let errorDescription = error?.localizedDescription
-            Task { @MainActor in
-                guard let self, self.sessionID == id else { return }
-                self.handleRecognition(number: number, text: text, finished: finished, error: errorDescription)
+        let (sequence, continuation) = AsyncStream.makeStream(
+            of: AnalyzerInput.self, bufferingPolicy: .bufferingNewest(100)
+        )
+        analyzer = newAnalyzer
+        analyzerInput = continuation
+        analysisFormat = format
+        transcriptionWork = Task { [weak self] in
+            do {
+                for try await result in transcriber.results {
+                    guard let self, self.sessionID == id, !Task.isCancelled else { return }
+                    let line = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !line.isEmpty else { continue }
+                    self.englishText = line
+                    guard result.isFinal else { continue }
+                    self.pendingTranslation = line
+                    self.translatePending()
+                }
+            } catch {
+                guard let self, self.sessionID == id, !Task.isCancelled else { return }
+                self.detail = "Lỗi nhận dạng: " + error.localizedDescription
+                await self.stop("Bộ nhận dạng đã dừng.")
             }
         }
+        try await newAnalyzer.start(inputSequence: sequence)
     }
 
-    private func finishInput(_ segment: Segment) {
-        segment.inputEnded = true
-        segment.request.endAudio()
-        segment.task?.finish()
-        let id = sessionID
-        let number = segment.number
-        segment.timeout = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2))
-            guard !Task.isCancelled, let self, self.sessionID == id else { return }
-            self.handleRecognition(number: number, text: nil, finished: true, error: nil)
+    private func sendForRecognition(_ buffer: AVAudioPCMBuffer) {
+        guard let analysisFormat, let analyzerInput else { return }
+        if buffer.format == analysisFormat {
+            analyzerInput.yield(AnalyzerInput(buffer: buffer))
+            return
         }
-    }
 
-    private func handleRecognition(number: Int, text: String?, finished: Bool, error: String?) {
-        guard let segment = active, segment.number == number else { return }
-        if let text, !text.isEmpty { segment.latestText = text }
-        guard finished else { return }
-
-        active = nil
-        segment.cancel()
-        let line = segment.latestText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !line.isEmpty {
-            detail = ""
-            englishText = line
-            pendingTranslation = line
-            translatePending()
-        } else if let error, englishText.isEmpty {
-            detail = "Chưa nhận dạng được lời nói: " + error
+        if audioConverter?.inputFormat != buffer.format {
+            audioConverter = AVAudioConverter(from: buffer.format, to: analysisFormat)
+        }
+        let ratio = analysisFormat.sampleRate / buffer.format.sampleRate
+        let capacity = AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up)) + 64
+        guard let audioConverter,
+              let output = AVAudioPCMBuffer(pcmFormat: analysisFormat, frameCapacity: capacity) else {
+            detail = RecognitionSetupError.incompatibleAudio.localizedDescription
+            return
+        }
+        var needsInput = true
+        var error: NSError?
+        let conversionStatus = audioConverter.convert(to: output, error: &error) { _, status in
+            guard needsInput else {
+                status.pointee = .noDataNow
+                return nil
+            }
+            needsInput = false
+            status.pointee = .haveData
+            return buffer
+        }
+        guard conversionStatus != .error else {
+            detail = error?.localizedDescription ?? RecognitionSetupError.incompatibleAudio.localizedDescription
+            return
+        }
+        if output.frameLength > 0 {
+            analyzerInput.yield(AnalyzerInput(buffer: output))
         }
     }
 
