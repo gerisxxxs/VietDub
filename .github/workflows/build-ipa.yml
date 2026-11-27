@@ -1,0 +1,42 @@
+name: Build VietDub IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    runs-on: xcode-27
+    timeout-minutes: 15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.app/Contents/Developer
+
+    steps:
+      - name: Check out VietDub
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Build for iPhone
+        run: |
+          xcodebuild -version
+          bash ./build-unsigned-ipa.sh
+
+      - name: Verify IPA and iPhone binary
+        run: |
+          unzip -t VietDub-unsigned.ipa
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
+          unzip -q VietDub-unsigned.ipa -d "$stage"
+          xcrun lipo -verify_arch arm64 "$stage/Payload/VietDub.app/VietDub"
+          xcrun vtool -show-build "$stage/Payload/VietDub.app/VietDub"
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v7
+        with:
+          path: VietDub-unsigned.ipa
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
