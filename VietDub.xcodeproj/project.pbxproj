@@ -110,10 +110,10 @@
             isa = XCBuildConfiguration;
             buildSettings = {
                 CODE_SIGN_STYLE = Automatic;
-                CURRENT_PROJECT_VERSION = 2;
+                CURRENT_PROJECT_VERSION = 3;
                 GENERATE_INFOPLIST_FILE = NO;
                 INFOPLIST_FILE = VietDub/Info.plist;
-                MARKETING_VERSION = 0.1.1;
+                MARKETING_VERSION = 0.1.2;
                 PRODUCT_BUNDLE_IDENTIFIER = com.vietdub.prototype;
                 PRODUCT_NAME = "$(TARGET_NAME)";
                 SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -126,10 +126,10 @@
             isa = XCBuildConfiguration;
             buildSettings = {
                 CODE_SIGN_STYLE = Automatic;
-                CURRENT_PROJECT_VERSION = 2;
+                CURRENT_PROJECT_VERSION = 3;
                 GENERATE_INFOPLIST_FILE = NO;
                 INFOPLIST_FILE = VietDub/Info.plist;
-                MARKETING_VERSION = 0.1.1;
+                MARKETING_VERSION = 0.1.2;
                 PRODUCT_BUNDLE_IDENTIFIER = com.vietdub.prototype;
                 PRODUCT_NAME = "$(TARGET_NAME)";
                 SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";

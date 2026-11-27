@@ -1,6 +1,6 @@
 # VietDub cho iPhone
 
-VietDub là app chạy cùng YouTube chính thức. Khi bạn cấp quyền chia sẻ màn hình, app thử nhận luồng âm thanh hệ thống bằng ScreenCaptureKit, nhận dạng lời tiếng Anh liên tục bằng SpeechAnalyzer, dịch sang tiếng Việt và đọc bằng giọng có sẵn trên iPhone. Tiếng Việt phát cùng tiếng YouTube và sẽ trễ hơn lời gốc. Bản thử ưu tiên theo kịp video nên có thể bỏ qua đoạn cũ khi xử lý chậm hơn tốc độ phát.
+VietDub là app chạy cùng YouTube chính thức. Khi bạn cấp quyền chia sẻ màn hình, app thử nhận luồng âm thanh hệ thống bằng ScreenCaptureKit, nhận dạng lời tiếng Anh bằng Whisper Tiny English trên CPU, theo đoạn 4,5 giây, dịch sang tiếng Việt và đọc bằng giọng có sẵn trên iPhone. Tiếng Việt phát cùng tiếng YouTube và sẽ trễ hơn lời gốc. Bản thử ưu tiên theo kịp video nên có thể bỏ qua đoạn cũ khi xử lý chậm hơn tốc độ phát.
 
 App xử lý âm thanh trong bộ nhớ, dùng nhận dạng trên máy và dịch bằng các gói ngôn ngữ của Apple. App không lưu bản ghi và không yêu cầu API key. Có thể cần mạng để tải gói ngôn ngữ lần đầu. Khi chia sẻ toàn màn hình, luồng âm thanh có thể chứa cả âm thanh của app khác trên thiết bị.
 
@@ -13,9 +13,9 @@ App xử lý âm thanh trong bộ nhớ, dùng nhận dạng trên máy và dị
 ## Build và ký
 
 - Cần macOS, Xcode có iOS 27 SDK và iPhone chạy iOS 27 trở lên. Máy thật cần thiết để xác minh luồng âm thanh YouTube.
-- Mở `VietDub.xcodeproj`, chọn target **VietDub**, vào **Signing & Capabilities**, chọn **Team** và thay Bundle Identifier theo provisioning profile. Sau đó chọn iPhone và bấm **Run**.
+- Dùng script bên dưới để tải và biên dịch whisper.cpp, rồi đóng gói cả mô hình vào IPA. Cần cài CMake cùng Xcode nếu build trên Mac của bạn.
 - Nếu muốn dùng app ký IPA riêng, chạy `./build-unsigned-ipa.sh com.tenban.vietdub` trên Mac. Thay Bundle ID theo profile, rồi nhập `VietDub-unsigned.ipa` vào công cụ ký của bạn. Giữ hai Background Modes **screen-capture** và **audio** khi ký. Chứng chỉ và private key ở trên thiết bị của bạn.
-- Gói mã nguồn chưa được build bằng Xcode hay thử trên iPhone. Gói ZIP không chứa IPA.
+- Bản sửa nhận dạng bằng mô hình Whisper Tiny English được đóng gói sẵn. Gói dịch Anh → Việt có thể cần tải ở lần đầu.
 
 ## Thử khi xem YouTube
 

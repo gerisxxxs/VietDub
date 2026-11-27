@@ -1,7 +1,6 @@
 import AVFoundation
 import CoreMedia
 import ScreenCaptureKit
-import Speech
 import SwiftUI
 import Translation
 import UIKit
@@ -32,29 +31,15 @@ final class DubController: NSObject, ObservableObject {
     private var ownsAudioSession = false
     private var totalAudio: Double = 0
     private var captureOnly = false
-    private var speechLocale: Locale?
-    private var analyzer: SpeechAnalyzer?
-    private var analyzerInput: AsyncStream<AnalyzerInput>.Continuation?
-    private var transcriptionWork: Task<Void, Never>?
-    private var analysisFormat: AVAudioFormat?
+    private let recognizer = WhisperRecognizer()
+    private let recognitionFormat = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+    private var recognitionWork: Task<Void, Never>?
+    private var collectedSamples: [Float] = []
+    private var pendingSamples: [Float]?
     private var audioConverter: AVAudioConverter?
     private var translationWork: Task<Void, Never>?
     private var pendingSpeech: String?
     private var pendingTranslation: String?
-
-    private enum RecognitionSetupError: LocalizedError {
-        case unavailable
-        case missingFormat
-        case incompatibleAudio
-
-        var errorDescription: String? {
-            switch self {
-            case .unavailable: "iPhone này chưa hỗ trợ mô hình nhận dạng tiếng Anh."
-            case .missingFormat: "Chưa có định dạng cho mô hình nhận dạng tiếng Anh."
-            case .incompatibleAudio: "Không chuyển được âm thanh YouTube sang định dạng nhận dạng."
-            }
-        }
-    }
 
     override init() {
         super.init()
@@ -70,16 +55,9 @@ final class DubController: NSObject, ObservableObject {
         do {
             try await session.prepareTranslation()
             _ = try await session.translate("This is a translation test.")
-            status = "Đang chuẩn bị mô hình nhận dạng tiếng Anh…"
-            guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en-US")) else {
-                throw RecognitionSetupError.unavailable
-            }
-            let transcriber = SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
-            if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
-                try await request.downloadAndInstall()
-            }
+            status = "Đang nạp mô hình nhận dạng tiếng Anh…"
+            try await recognizer.prepare()
             try Task.checkCancellation()
-            speechLocale = locale
             modelsReady = true
             status = "Sẵn sàng dịch Anh → Việt."
         } catch is CancellationError {
@@ -102,17 +80,7 @@ final class DubController: NSObject, ObservableObject {
         let id = UUID()
         sessionID = id
         if !captureOnly {
-            status = "Đang khởi động nhận dạng tiếng Anh…"
-            do {
-                try await startRecognition(sessionID: id)
-                guard id == sessionID else { return }
-                translator = TranslationSession(installedSource: Self.english, target: Self.vietnamese)
-            } catch {
-                guard id == sessionID else { return }
-                detail = error.localizedDescription
-                await stop("Không khởi động được bộ nhận dạng.")
-                return
-            }
+            translator = TranslationSession(installedSource: Self.english, target: Self.vietnamese)
         }
 
         var pickerConfiguration = SCContentSharingPickerConfiguration()
@@ -192,14 +160,11 @@ final class DubController: NSObject, ObservableObject {
 
         let oldStream = stream
         stream = nil
-        let oldAnalyzer = analyzer
-        analyzer = nil
-        analyzerInput?.finish()
-        analyzerInput = nil
-        transcriptionWork?.cancel()
-        transcriptionWork = nil
+        recognitionWork?.cancel()
+        recognitionWork = nil
+        collectedSamples.removeAll(keepingCapacity: true)
+        pendingSamples = nil
         audioConverter = nil
-        analysisFormat = nil
         pendingSpeech = nil
         pendingTranslation = nil
         translationWork?.cancel()
@@ -209,7 +174,6 @@ final class DubController: NSObject, ObservableObject {
         releasePlayback()
 
         if let oldStream { try? await oldStream.stopCapture() }
-        await oldAnalyzer?.cancelAndFinishNow()
         busy = false
         stopping = false
     }
@@ -253,7 +217,7 @@ final class DubController: NSObject, ObservableObject {
         if measureLevel { receivedSeconds = totalAudio }
         guard measureLevel || !captureOnly else { return }
         guard let pcm = makePCMBuffer(from: buffer) else {
-            if !captureOnly { detail = RecognitionSetupError.incompatibleAudio.localizedDescription }
+            if !captureOnly { detail = "Không chuyển được định dạng âm thanh YouTube." }
             return
         }
         if measureLevel, let peak = peakLevel(of: pcm) {
@@ -291,80 +255,69 @@ final class DubController: NSObject, ObservableObject {
         return 20 * log10(max(peak, 0.0001))
     }
 
-    private func startRecognition(sessionID id: UUID) async throws {
-        guard let speechLocale else { throw RecognitionSetupError.unavailable }
-        let transcriber = SpeechTranscriber(locale: speechLocale, preset: .progressiveTranscription)
-        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
-            throw RecognitionSetupError.missingFormat
-        }
-        guard id == sessionID else { return }
-        let newAnalyzer = SpeechAnalyzer(modules: [transcriber])
-        try await newAnalyzer.prepareToAnalyze(in: format)
-        guard id == sessionID else {
-            await newAnalyzer.cancelAndFinishNow()
-            return
-        }
-
-        let (sequence, continuation) = AsyncStream.makeStream(
-            of: AnalyzerInput.self, bufferingPolicy: .bufferingNewest(100)
-        )
-        analyzer = newAnalyzer
-        analyzerInput = continuation
-        analysisFormat = format
-        transcriptionWork = Task { [weak self] in
-            do {
-                for try await result in transcriber.results {
-                    guard let self, self.sessionID == id, !Task.isCancelled else { return }
-                    let line = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !line.isEmpty else { continue }
-                    self.englishText = line
-                    guard result.isFinal else { continue }
-                    self.pendingTranslation = line
-                    self.translatePending()
+    private func sendForRecognition(_ buffer: AVAudioPCMBuffer) {
+        let pcm: AVAudioPCMBuffer
+        if buffer.format == recognitionFormat {
+            pcm = buffer
+        } else {
+            if audioConverter?.inputFormat != buffer.format {
+                audioConverter = AVAudioConverter(from: buffer.format, to: recognitionFormat)
+            }
+            let ratio = recognitionFormat.sampleRate / buffer.format.sampleRate
+            let capacity = AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up)) + 64
+            guard let audioConverter,
+                  let output = AVAudioPCMBuffer(pcmFormat: recognitionFormat, frameCapacity: capacity) else {
+                detail = "Không chuyển được định dạng âm thanh YouTube."
+                return
+            }
+            var needsInput = true
+            var error: NSError?
+            let conversionStatus = audioConverter.convert(to: output, error: &error) { _, status in
+                guard needsInput else {
+                    status.pointee = .noDataNow
+                    return nil
                 }
+                needsInput = false
+                status.pointee = .haveData
+                return buffer
+            }
+            guard conversionStatus != .error else {
+                detail = "Lỗi xử lý âm thanh: " + (error?.localizedDescription ?? "Không rõ nguyên nhân.")
+                return
+            }
+            pcm = output
+        }
+        guard let samples = pcm.floatChannelData?[0], pcm.frameLength > 0 else { return }
+        collectedSamples.append(contentsOf: UnsafeBufferPointer(start: samples, count: Int(pcm.frameLength)))
+        let clipSize = 72_000
+        guard collectedSamples.count >= clipSize else { return }
+        pendingSamples = Array(collectedSamples.prefix(clipSize))
+        collectedSamples.removeFirst(clipSize)
+        recognizePending()
+    }
+
+    private func recognizePending() {
+        guard recognitionWork == nil, let samples = pendingSamples else { return }
+        pendingSamples = nil
+        let id = sessionID
+        recognitionWork = Task { [weak self, recognizer] in
+            defer {
+                if let self, self.sessionID == id {
+                    self.recognitionWork = nil
+                    self.recognizePending()
+                }
+            }
+            do {
+                let line = try await recognizer.recognize(samples)
+                guard let self, self.sessionID == id, !Task.isCancelled, !line.isEmpty else { return }
+                self.detail = ""
+                self.englishText = line
+                self.pendingTranslation = line
+                self.translatePending()
             } catch {
                 guard let self, self.sessionID == id, !Task.isCancelled else { return }
                 self.detail = "Lỗi nhận dạng: " + error.localizedDescription
-                await self.stop("Bộ nhận dạng đã dừng.")
             }
-        }
-        try await newAnalyzer.start(inputSequence: sequence)
-    }
-
-    private func sendForRecognition(_ buffer: AVAudioPCMBuffer) {
-        guard let analysisFormat, let analyzerInput else { return }
-        if buffer.format == analysisFormat {
-            analyzerInput.yield(AnalyzerInput(buffer: buffer))
-            return
-        }
-
-        if audioConverter?.inputFormat != buffer.format {
-            audioConverter = AVAudioConverter(from: buffer.format, to: analysisFormat)
-        }
-        let ratio = analysisFormat.sampleRate / buffer.format.sampleRate
-        let capacity = AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up)) + 64
-        guard let audioConverter,
-              let output = AVAudioPCMBuffer(pcmFormat: analysisFormat, frameCapacity: capacity) else {
-            detail = RecognitionSetupError.incompatibleAudio.localizedDescription
-            return
-        }
-        var needsInput = true
-        var error: NSError?
-        let conversionStatus = audioConverter.convert(to: output, error: &error) { _, status in
-            guard needsInput else {
-                status.pointee = .noDataNow
-                return nil
-            }
-            needsInput = false
-            status.pointee = .haveData
-            return buffer
-        }
-        guard conversionStatus != .error else {
-            detail = error?.localizedDescription ?? RecognitionSetupError.incompatibleAudio.localizedDescription
-            return
-        }
-        if output.frameLength > 0 {
-            analyzerInput.yield(AnalyzerInput(buffer: output))
         }
     }
 
@@ -451,5 +404,73 @@ extension DubController: SCContentSharingPickerObserver, SCStreamDelegate, SCStr
                 self.releasePlayback()
             }
         }
+    }
+}
+
+
+private actor WhisperRecognizer {
+    private var model: OpaquePointer?
+
+    private enum ModelError: LocalizedError {
+        case missing
+        case couldNotLoad
+        case recognition(Int32)
+
+        var errorDescription: String? {
+            switch self {
+            case .missing: "IPA thiếu mô hình nhận dạng Whisper."
+            case .couldNotLoad: "Không nạp được mô hình nhận dạng Whisper."
+            case .recognition(let code): "Whisper dừng với mã lỗi \(code)."
+            }
+        }
+    }
+
+    deinit {
+        if let model { whisper_free(model) }
+    }
+
+    func prepare() throws {
+        guard model == nil else { return }
+        guard let url = Bundle.main.url(forResource: "ggml-tiny.en-q5_1", withExtension: "bin") else {
+            throw ModelError.missing
+        }
+        var config = whisper_context_default_params()
+        config.use_gpu = false
+        guard model == nil, let context = url.path.withCString({
+            whisper_init_from_file_with_params($0, config)
+        }) else { throw ModelError.couldNotLoad }
+        model = context
+    }
+
+    func recognize(_ samples: [Float]) throws -> String {
+        try Task.checkCancellation()
+        guard let model else { throw ModelError.couldNotLoad }
+        guard samples.contains(where: { abs($0) > 0.006 }) else { return "" }
+
+        var parameters = whisper_full_default_params(WHISPER_SAMPLING_GREEDY)
+        parameters.n_threads = 3
+        parameters.no_context = true
+        parameters.no_timestamps = true
+        parameters.print_special = false
+        parameters.print_progress = false
+        parameters.print_realtime = false
+        parameters.print_timestamps = false
+        parameters.audio_ctx = 384
+
+        let code = samples.withUnsafeBufferPointer {
+            whisper_full(model, parameters, $0.baseAddress, Int32($0.count))
+        }
+        guard code == 0 else { throw ModelError.recognition(code) }
+        try Task.checkCancellation()
+
+        var parts: [String] = []
+        for index in 0..<whisper_full_n_segments(model) {
+            guard let text = whisper_full_get_segment_text(model, index) else { continue }
+            let line = String(cString: text).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !line.isEmpty, !line.hasPrefix("["), !line.hasPrefix("(") {
+                parts.append(line)
+            }
+        }
+        return parts.joined(separator: " ")
     }
 }
